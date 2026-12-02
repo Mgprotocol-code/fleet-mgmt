@@ -3652,16 +3652,11 @@ async function onGpsUpload(file){
   paint();
 }
 /* ---------- GPS: combined period model (all uploaded days joined) ---------- */
-const GPS_DAY_S=6*60,GPS_DAY_E=19*60+30,GPS_NIGHT_S=17*60+30,GPS_NIGHT_E=7*60+30; // day 06:00–19:30 · night 17:30–07:30
+const GPS_MOVE_KM=0.5,GPS_DAY_S=6*60+30,GPS_DAY_E=19*60+30,GPS_NIGHT_S=18*60,GPS_NIGHT_E=8*60; // day 06:30–19:30 · night 18:00–08:00 (next morning)
 const hmMin=t=>{const m=/^(\d{1,2}):(\d{2})(?::(\d{2}))?$/.exec(String(t||"").trim());return m?(+m[1])*60+(+m[2])+(+(m[3]||0))/60:null};
 const dIdx=d=>Math.round(Date.parse(d+"T00:00:00Z")/864e5),idxD=i=>new Date(i*864e5).toISOString().slice(0,10);
 const clock=m=>{m=((m%1440)+1440)%1440;return`${pad(Math.floor(m/60))}:${pad(Math.floor(m%60))}`};
-const GPS_REST=240; // a break of 4 hours or more ends a duty
-function tripType(s,e,g){g=g||0;const D=Math.floor(s/1440)*1440;
-  if(s>=D+GPS_DAY_S-g&&e<=D+GPS_DAY_E+g)return"day";  if((s>=D-1440+GPS_NIGHT_S-g&&e<=D+GPS_NIGHT_E+g)||(s>=D+GPS_NIGHT_S-g&&e<=D+1440+GPS_NIGHT_E+g))return"night";
-  const D2=D+1440;if(s>=D2+GPS_DAY_S-g&&e<=D2+GPS_DAY_E+g)return"day";return"span"}
-function outsideDay(s,e){let inDay=0;const D=Math.floor(s/1440);for(let d=D-1;d<=D+2;d++){const a=Math.max(s,d*1440+GPS_DAY_S),b=Math.min(e,d*1440+GPS_DAY_E);if(b>a)inDay+=b-a}return Math.max(0,(e-s)-inDay)}
-const patLabel={day:"Day only",night:"Night only","24h":"24-hour",drove:"Drove (no trip times)"};
+const ovl=(s,e,a,b)=>Math.max(0,Math.min(e,b)-Math.max(s,a));
 function gpsModel(){
   const cut=isoD(new Date(Date.now()-GPS_KEEP_DAYS*DAY));const all=(S.gps||[]).filter(g=>g.date>=cut).sort((a,b)=>a.date.localeCompare(b.date));if(!all.length)return null;
   const dates=all.map(g=>g.date);let from=dates.includes(S.gpsFrom)?S.gpsFrom:dates[0],to=dates.includes(S.gpsTo)?S.gpsTo:dates[dates.length-1];if(from>to)[from,to]=[to,from];
@@ -3670,42 +3665,37 @@ function gpsModel(){
   const carOf=r=>(r.carId&&S.cars.find(c=>c._id===r.carId))||S.cars.find(c=>npk(c.plate)===npk(r.plate))||gpsMatch(r.device,r.imei);
   const P=new Map();gpsFleet().filter(c=>(!fo&&!fl)||inF(c)).forEach(c=>P.set(c._id,{c,km:0,days:new Map(),trips:[]}));
   const unknown=new Map(),imeiBad=new Map();let legacy=0;
-  const add=(g,inRange)=>{const di=dIdx(g.date);if(inRange&&!g.cars.some(r=>Array.isArray(r.t)))legacy++;
+  const add=(g,inRange)=>{const di=dIdx(g.date);if(inRange&&!g.cars.some(r=>Array.isArray(r.t)&&r.t.length))legacy++;
     g.cars.forEach(r=>{const c=carOf(r);if(!c){if(inRange)unknown.set(r.device,(unknown.get(r.device)||0)+1);return}if((fo||fl)&&!inF(c))return;if(inRange&&imeiOff(r,c))imeiBad.set(c._id,[c.plate,r.imei,c.imei]);
       let x=P.get(c._id);if(!x){if(!inRange)return;x={c,km:0,days:new Map(),trips:[]};P.set(c._id,x)}
-      if(inRange){x.km+=+r.km||0;x.days.set(g.date,{km:+r.km||0,max:+r.max||0,over:r.over||0,hasT:Array.isArray(r.t)})}
+      if(inRange){x.km+=+r.km||0;x.days.set(g.date,{km:+r.km||0,max:+r.max||0,over:r.over||0,hasT:Array.isArray(r.t)&&r.t.length>0})}
       (r.t||[]).forEach(t=>{const s=hmMin(t[0]),e0=hmMin(t[1]);if(s==null)return;let e=e0==null?s:e0;if(e<s)e+=1440;if(!inRange&&s>=GPS_NIGHT_E)return;x.trips.push({s:di*1440+s,e:di*1440+e,km:+t[2]||0,max:+t[3]||0,next:!inRange})})})};
-  G.forEach(g=>add(g,true));if(next)add(next,false); // next day's early hours complete the last night
-  const o0=dIdx(from),o1=dIdx(to);const opN=o1-o0+1;
+  G.forEach(g=>add(g,true));if(next)add(next,false); // next day's morning completes the last night
+  const o0=dIdx(from),o1=dIdx(to);
   P.forEach(x=>{x.trips.sort((a,b)=>a.s-b.s);const T=[];x.trips.forEach(t=>{const p=T[T.length-1];if(p&&t.s-p.e<=2&&Math.floor(p.s/1440)!==Math.floor(t.s/1440)){p.e=Math.max(p.e,t.e);p.km+=t.km;p.max=Math.max(p.max,t.max)}else T.push({...t})});x.trips=T;
-    const g0=+S.gpsGrace||0;T.forEach(t=>{t.out=outsideDay(t.s,t.e)});
-    const duties=[];T.forEach(t=>{const d=duties[duties.length-1];if(d&&t.s-d.last<GPS_REST){d.last=Math.max(d.last,t.e);d.T.push(t)}else duties.push({first:t.s,last:t.e,T:[t]})});
-    x.od=new Map();x.duties=duties;
-    const getOD=op=>{let d=x.od.get(op);if(!d){d={types:new Set(),km:0,trips:0,first:null,last:null,out:0,outKm:0,over:0,max:0};x.od.set(op,d)}return d};
-    duties.forEach(du=>{du.type=tripType(du.first,du.last,g0);
-      const ops=[];for(let op=Math.floor((du.first-GPS_DAY_S)/1440);op<=Math.floor((du.last-GPS_DAY_S)/1440);op++){const a=Math.max(du.first,op*1440+GPS_DAY_S),b=Math.min(du.last,op*1440+GPS_DAY_S+1440);if(b-a>=120)ops.push(op)}
-      if(!ops.length)ops.push(Math.floor(((du.first+du.last)/2-GPS_DAY_S)/1440));du.ops=ops; // a long duty counts on every day it covers 2 h or more
-      ops.forEach(op=>{if(op>=o0&&op<=o1)getOD(op).types.add(du.type)});
-      du.T.forEach(t=>{let op=ops.length===1?ops[0]:Math.min(ops[ops.length-1],Math.max(ops[0],Math.floor((t.s-GPS_DAY_S)/1440)));if(op<o0||op>o1)return;const d=getOD(op);
-        d.km+=t.km;d.trips++;d.out+=t.out;d.outKm+=t.e>t.s?t.km*t.out/(t.e-t.s):0;if(t.max>GPS_SPEED)d.over++;d.max=Math.max(d.max,t.max);d.first=d.first==null?t.s:Math.min(d.first,t.s);d.last=d.last==null?t.e:Math.max(d.last,t.e)})});
-    x.od.forEach((d,op)=>{if(d.first==null){d.first=op*1440+GPS_DAY_S;d.last=d.first}});
-    x.od.forEach(d=>{d.pat=d.types.has("span")||(d.types.has("day")&&d.types.has("night"))?"24h":d.types.has("night")?"night":"day";d.span=d.last-d.first});
-    G.forEach(g=>{const dd=x.days.get(g.date);if(dd&&dd.km>=GPS_MIN_KM&&!dd.hasT&&!x.od.has(dIdx(g.date)))x.od.set(dIdx(g.date),{pat:"drove",km:dd.km,trips:0,out:0,outKm:0,span:0,over:dd.over||0,max:dd.max})});
+    x.od=new Map();
+    const M2=T.filter(t=>t.km>=GPS_MOVE_KM); // ignore parking moves
+    const byOp=new Map();M2.forEach(t=>{const op=Math.floor((t.s-360)/1440);if(op<o0||op>o1)return;if(!byOp.has(op))byOp.set(op,[]);byOp.get(op).push(t)}); // a car-day runs 06:00–06:00
+    byOp.forEach((ts,d)=>{const F=Math.min(...ts.map(t=>t.s)),E=Math.max(...ts.map(t=>t.e));const D=d*1440;
+      const fitDay=F>=D+GPS_DAY_S&&E<=D+GPS_DAY_E,fitNight=(F>=D+GPS_NIGHT_S&&E<=D+1440+GPS_NIGHT_E)||(F>=D-1440+GPS_NIGHT_S&&E<=D+GPS_NIGHT_E);
+      let dm=0,nm=0;ts.forEach(t=>{dm+=ovl(t.s,t.e,D+GPS_DAY_S,D+GPS_DAY_E);nm+=ovl(t.s,t.e,D-1440+GPS_NIGHT_S,D+GPS_NIGHT_E)+ovl(t.s,t.e,D+GPS_NIGHT_S,D+1440+GPS_NIGHT_E)});
+      const pat=fitDay?"day":fitNight?"night":(nm>dm?"night":"day");const mins=ts.reduce((a,t)=>a+(t.e-t.s),0),kmv=ts.reduce((a,t)=>a+t.km,0);
+      x.od.set(d,{pat,dayTrips:pat==="day"?ts.length:0,nightTrips:pat==="night"?ts.length:0,dayMin:pat==="day"?mins:0,nightMin:pat==="night"?mins:0,dayKm:pat==="day"?kmv:0,nightKm:pat==="night"?kmv:0,nFirst:F,nLast:E,first:F,last:E})});
+    G.forEach(g=>{const dd=x.days.get(g.date);if(dd&&dd.km>=GPS_MIN_KM&&!dd.hasT&&!x.od.has(dIdx(g.date)))x.od.set(dIdx(g.date),{noTimes:true,dayMin:0,nightMin:0,dayKm:0,nightKm:0,dayTrips:0,nightTrips:0})});
     const ds=G.map(g=>x.days.get(g.date)||{km:0,max:0,over:0});
     x.act=ds.filter(d=>d.km>=GPS_MIN_KM).length;x.stop=G.length-x.act;x.low=ds.filter(d=>d.km>=GPS_MIN_KM&&d.km<GPS_LOW).length;x.avg=x.act?x.km/x.act:0;
     x.max=Math.max(0,...ds.map(d=>d.max));x.overDays=ds.filter(d=>d.max>GPS_SPEED).length;
-    x.overTrips=G.reduce((a,g)=>{const dd=x.days.get(g.date);if(!dd)return a;if(dd.hasT){return a+x.trips.filter(t=>!t.next&&Math.floor(t.s/1440)===dIdx(g.date)&&t.max>GPS_SPEED).length}return a+(dd.over||0)},0);
-    const pats=[...x.od.values()];x.dayD=pats.filter(d=>d.pat==="day").length;x.nightD=pats.filter(d=>d.pat==="night").length;x.h24D=pats.filter(d=>d.pat==="24h").length;
-    x.out=pats.reduce((a,d)=>a+(d.out||0),0);x.outKm=pats.reduce((a,d)=>a+(d.outKm||0),0);x.span=Math.max(0,...pats.map(d=>d.span||0));
-    const lt=pats.filter(d=>d.last!=null);x.latest=lt.length?Math.max(...lt.map(d=>((d.last-GPS_DAY_S)%1440+1440)%1440)):null;x.earliest=lt.length?Math.min(...lt.map(d=>((d.first-GPS_DAY_S)%1440+1440)%1440)):null;
+    x.overTrips=G.reduce((a,g)=>{const dd=x.days.get(g.date);if(!dd)return a;if(dd.hasT)return a+x.trips.filter(t=>!t.next&&Math.floor(t.s/1440)===dIdx(g.date)&&t.max>GPS_SPEED).length;return a+(dd.over||0)},0);
+    const v=[...x.od.values()];x.dayD=v.filter(d=>d.dayTrips>0).length;x.nightD=v.filter(d=>d.nightTrips>0).length;
+    x.dayMin=v.reduce((a,d)=>a+d.dayMin,0);x.nightMin=v.reduce((a,d)=>a+d.nightMin,0);x.dayKm=v.reduce((a,d)=>a+d.dayKm,0);x.nightKm=v.reduce((a,d)=>a+d.nightKm,0);
+    const nl=v.filter(d=>d.pat==="night");x.nLatest=nl.length?Math.max(...nl.map(d=>((d.nLast-GPS_NIGHT_S)%1440+1440)%1440)):null;
     let run=0;for(let i=G.length-1;i>=0;i--){const dd=x.days.get(G[i].date);if(dd&&dd.km>=GPS_MIN_KM)break;run++}x.run=run});
   const L=[...P.values()];
-  const perOp=[];for(let o=o0;o<=o1;o++){const c={o,date:idxD(o),day:0,night:0,h24:0,drove:0,km:0,act:0,stop:0};const g=G.find(z=>z.date===c.date);
-    L.forEach(x=>{const d=x.od.get(o);if(d)c[d.pat==="24h"?"h24":d.pat]++;if(g){const dd=x.days.get(g.date);if(dd&&dd.km>=GPS_MIN_KM){c.act++;c.km+=dd.km}else c.stop++}});perOp.push(c)}
-  const lastComplete=!!next||!L.some(x=>x.trips.length);
-  return{all,dates,from,to,G,L,perOp,unknown,imeiBad,legacy,opN,lastComplete,fo,fl,inF};
+  const perOp=[];for(let o=o0;o<=o1;o++){const c={o,date:idxD(o),day:0,night:0,km:0,act:0,stop:0,dayKm:0,nightKm:0};const g=G.find(z=>z.date===c.date);
+    L.forEach(x=>{const d=x.od.get(o);if(d){if(d.dayTrips)c.day++;if(d.nightTrips)c.night++;c.dayKm+=d.dayKm;c.nightKm+=d.nightKm}if(g){const dd=x.days.get(g.date);if(dd&&dd.km>=GPS_MIN_KM){c.act++;c.km+=dd.km}else c.stop++}});perOp.push(c)}
+  return{all,dates,from,to,G,L,perOp,unknown,imeiBad,legacy,lastComplete:!!next,fo,fl,inF};
 }
-function gpsGroup(L,f){const m=new Map();L.forEach(x=>{const k=f(x.c)||"Not set";const y=m.get(k)||{k,cars:0,km:0,act:0,stop:0,low:0,dayD:0,nightD:0,h24D:0,over:0};y.cars++;y.km+=x.km;y.act+=x.act;y.stop+=x.stop;y.low+=x.low;y.dayD+=x.dayD;y.nightD+=x.nightD;y.h24D+=x.h24D;y.over+=x.overTrips;m.set(k,y)});return[...m.values()].sort((a,b)=>b.km-a.km)}
+function gpsGroup(L,f){const m=new Map();L.forEach(x=>{const k=f(x.c)||"Not set";const y=m.get(k)||{k,cars:0,km:0,act:0,stop:0,low:0,dayD:0,nightD:0,nightKm:0,nightMin:0,over:0};y.cars++;y.km+=x.km;y.act+=x.act;y.stop+=x.stop;y.low+=x.low;y.dayD+=x.dayD;y.nightD+=x.nightD;y.nightKm+=x.nightKm;y.nightMin+=x.nightMin;y.over+=x.overTrips;m.set(k,y)});return[...m.values()].sort((a,b)=>b.km-a.km)}
 async function genGpsReport(){
   try{const X=await loadXLSX();const M=gpsModel();if(!M){toast("No GPS data to report");return}
   const {L,G,perOp,from,to}=M;const typ=c=>`${c.brand||""} ${c.model||""}`.trim();const drv=c=>(carDriver(c)||{}).name||c.driver||"";const r1=x=>Math.round(x*10)/10;
@@ -3713,23 +3703,23 @@ async function genGpsReport(){
   const sheets=[];const mk=(name,blocks)=>{const aoa=[];blocks.forEach((b,bi)=>{if(bi)aoa.push([]);if(b.title)aoa.push([b.title]);if(b.note)aoa.push([b.note]);if(b.header)aoa.push(b.header);(b.rows||[]).forEach(r=>aoa.push(r));if(b.rows&&!b.rows.length)aoa.push(["(none)"])});
     const ws=X.utils.aoa_to_sheet(aoa);const w=[];aoa.forEach(r=>r.length>1&&r.forEach((v,i)=>{w[i]=Math.min(40,Math.max(w[i]||8,String(v??"").length+2))}));ws["!cols"]=w.map(x=>({wch:x||12}));
     Object.keys(ws).forEach(k=>{if(k[0]==="!")return;const c=ws[k];if(c.t==="n"&&!Number.isInteger(c.v))c.z="#,##0.0";else if(c.t==="n"&&Math.abs(c.v)>=1000)c.z="#,##0"});sheets.push([name,ws])};
-  const tot=(f)=>L.reduce((a,x)=>a+(+f(x)||0),0);const base=x=>[x.c.plate,typ(x.c),x.c.owner||"",x.c.location||"",drv(x.c)];const bH=["Car","Car type","Owner","Location","Driver"];
-  mk("Summary",[{title:`GPS report — ${label} (${G.length} uploaded day${G.length>1?"s":""})`,note:`Generated ${fmtD(isoD(today()))} · ${filt} · day driving 06:00–19:30 · night driving 17:30–07:30 · 24-hour = one continuous duty across day and night, or a day and a night duty the same day (a duty ends at a break of 4+ hours)${+S.gpsGrace?` · grace ${+S.gpsGrace} min`:""} · stopped = under ${GPS_MIN_KM} km · low use = under ${GPS_LOW} km · overspeed = over ${GPS_SPEED} km/h`,
+  const tot=f=>L.reduce((a,x)=>a+(+f(x)||0),0);const base=x=>[x.c.plate,typ(x.c),x.c.owner||"",x.c.location||"",drv(x.c)];const bH=["Car","Car type","Owner","Location","Driver"];
+  mk("Summary",[{title:`GPS report — ${label} (${G.length} uploaded day${G.length>1?"s":""})`,note:`Generated ${fmtD(isoD(today()))} · ${filt} · each car-day is Day (driving fits 06:30–19:30) or Night (fits 18:00–08:00), otherwise the window with more driving time · car-day 06:00–06:00 · moves under ${GPS_MOVE_KM} km ignored · stopped = under ${GPS_MIN_KM} km · low use = under ${GPS_LOW} km · overspeed = over ${GPS_SPEED} km/h`,
      header:["Item","Value"],rows:[["GPS cars",L.length],["Total km",r1(tot(x=>x.km))],["Km per car per day",L.length&&G.length?r1(tot(x=>x.km)/(L.length*G.length)):""],["Active car-days",tot(x=>x.act)],["Stopped car-days",tot(x=>x.stop)],["Cars stopped the whole period",L.filter(x=>!x.act).length],
-       ["Day-only car-days",tot(x=>x.dayD)],["Night-only car-days",tot(x=>x.nightD)],["24-hour car-days",tot(x=>x.h24D)],["Cars with 24-hour driving",L.filter(x=>x.h24D).length],["Hours driven outside 06:00–19:30",r1(tot(x=>x.out)/60)],
+       ["Day car-days (06:30–19:30)",tot(x=>x.dayD)],["Night car-days (18:00–08:00)",tot(x=>x.nightD)],["Cars with night car-days",L.filter(x=>x.nightD).length],["Driving hours on night days",r1(tot(x=>x.nightMin)/60)],["Km on night days",r1(tot(x=>x.nightKm))],
        [`Car-days under ${GPS_LOW} km`,tot(x=>x.low)],[`Trips over ${GPS_SPEED} km/h`,tot(x=>x.overTrips)],[`Cars over ${GPS_SPEED} km/h`,L.filter(x=>x.overDays).length],["Highest speed",Math.max(0,...L.map(x=>x.max))]]},
-    {title:"Per day (06:00–06:00)",header:["Day","Active","Stopped","Day only","Night only","24-hour","Km"],rows:perOp.map(p=>[fmtD(p.date),p.act,p.stop,p.day,p.night,p.h24,r1(p.km)])}]);
-  mk("Day-Night-24h",[{title:`Driving pattern — ${label}`,header:[...bH,"Day-only days","Night-only days","24-hour days","Hours outside 06:00–19:30","Km outside 06:00–19:30","Longest duty (first–last trip, h)","Earliest start","Latest finish"],
-    rows:[...L].sort((a,b)=>b.h24D-a.h24D||b.nightD-a.nightD||b.out-a.out).map(x=>[...base(x),x.dayD,x.nightD,x.h24D,r1(x.out/60),r1(x.outKm),r1(x.span/60),x.earliest!=null?clock(x.earliest+GPS_DAY_S):"",x.latest!=null?clock(x.latest+GPS_DAY_S):""])}]);
+    {title:"Per day",header:["Day","Active","Stopped","Day cars","Night cars","Km","Km on night days"],rows:perOp.map(p=>[fmtD(p.date),p.act,p.stop,p.day,p.night,r1(p.km),r1(p.nightKm)])}]);
+  mk("Day and Night",[{title:`Day and night driving — ${label}`,header:[...bH,"Day days","Night days","Driving hours (day days)","Driving hours (night days)","Km (day days)","Km (night days)","Latest finish (night)"],
+    rows:[...L].sort((a,b)=>b.nightD-a.nightD||b.nightMin-a.nightMin).map(x=>[...base(x),x.dayD,x.nightD,r1(x.dayMin/60),r1(x.nightMin/60),r1(x.dayKm),r1(x.nightKm),x.nLatest!=null?clock(x.nLatest+GPS_NIGHT_S):""])}]);
   mk(`Over ${GPS_SPEED} kmh`,[{title:`Over ${GPS_SPEED} km/h — ${label}`,header:[...bH,"Days over",`Trips over ${GPS_SPEED}`,"Highest km/h"],rows:L.filter(x=>x.overDays).sort((a,b)=>b.overTrips-a.overTrips||b.max-a.max).map(x=>[...base(x),x.overDays,x.overTrips,x.max])}]);
   mk("Stopped",[{title:`Stopped — ${label}`,header:[...bH,"Stopped days",`of ${G.length}`,"Stopped in a row (to the end)","Car status (AF)"],rows:L.filter(x=>x.stop).sort((a,b)=>b.stop-a.stop).map(x=>[...base(x),x.stop,G.length,x.run,x.c.health||""])}]);
   mk(`Under ${GPS_LOW} km`,[{title:`Under ${GPS_LOW} km — ${label}`,header:[...bH,`Days under ${GPS_LOW} km`,"Active days","Average km per active day"],rows:L.filter(x=>x.low).sort((a,b)=>b.low-a.low).map(x=>[...base(x),x.low,x.act,r1(x.avg)])}]);
-  const gH=["GPS cars","Total km","Active car-days","Stopped car-days",`Under ${GPS_LOW} km car-days`,"Day-only","Night-only","24-hour",`Trips over ${GPS_SPEED}`];const gR=y=>[y.k,y.cars,r1(y.km),y.act,y.stop,y.low,y.dayD,y.nightD,y.h24D,y.over];
+  const gH=["GPS cars","Total km","Active car-days","Stopped car-days",`Under ${GPS_LOW} km car-days`,"Day car-days","Night car-days","Km on night days",`Trips over ${GPS_SPEED}`];const gR=y=>[y.k,y.cars,r1(y.km),y.act,y.stop,y.low,y.dayD,y.nightD,r1(y.nightKm),y.over];
   mk("By owner-location-type",[{title:"By owner",header:["Owner",...gH],rows:gpsGroup(L,c=>c.owner).map(gR)},{title:"By location",header:["Location",...gH],rows:gpsGroup(L,c=>c.location).map(gR)},{title:"By car type",header:["Car type",...gH],rows:gpsGroup(L,c=>typ(c)).map(gR)}]);
-  mk("All cars",[{title:`All GPS cars — ${label}`,header:[...bH,"Total km","Active days","Stopped days","Average km per active day",`Under ${GPS_LOW} km days`,"Day-only","Night-only","24-hour","Hours outside 06:00–19:30",`Trips over ${GPS_SPEED}`,"Highest km/h"],
-    rows:[...L].sort((a,b)=>b.km-a.km).map(x=>[...base(x),r1(x.km),x.act,x.stop,r1(x.avg),x.low,x.dayD,x.nightD,x.h24D,r1(x.out/60),x.overTrips,x.max||""])}]);
-  const det=[];L.forEach(x=>perOp.forEach(p=>{const d=x.od.get(p.o),dd=x.days.get(p.date);det.push([fmtD(p.date),...base(x),dd?r1(dd.km):0,d?patLabel[d.pat]:(dd&&dd.km>=GPS_MIN_KM?"":"Stopped"),d&&d.trips?d.trips:"",d&&d.first!=null?clock(d.first):"",d&&d.last!=null?clock(d.last):"",d?r1((d.out||0)/60):"",dd?dd.max:""])}));
-  mk("Daily detail",[{title:"Every car, every day (a duty is counted on the day it mostly falls in)",header:["Day",...bH,"Km","Pattern","Trips","First trip","Last trip","Hours outside 06:00–19:30","Max km/h"],rows:det}]);
+  mk("All cars",[{title:`All GPS cars — ${label}`,header:[...bH,"Total km","Active days","Stopped days","Average km per active day",`Under ${GPS_LOW} km days`,"Day days","Night days","Driving hours (night days)","Km (night days)",`Trips over ${GPS_SPEED}`,"Highest km/h"],
+    rows:[...L].sort((a,b)=>b.km-a.km).map(x=>[...base(x),r1(x.km),x.act,x.stop,r1(x.avg),x.low,x.dayD,x.nightD,r1(x.nightMin/60),r1(x.nightKm),x.overTrips,x.max||""])}]);
+  const det=[];L.forEach(x=>perOp.forEach(p=>{const d=x.od.get(p.o),dd=x.days.get(p.date);det.push([fmtD(p.date),...base(x),dd?r1(dd.km):0,d&&d.pat?(d.pat==="day"?"Day":"Night"):(dd&&dd.km>=GPS_MIN_KM?"":"Stopped"),d&&d.first!=null?clock(d.first):"",d&&d.last!=null?clock(d.last):"",dd?dd.max:""])}));
+  mk("Daily detail",[{title:"Every car, every day (car-day 06:00–06:00)",header:["Day",...bH,"Km","Day / Night","First move","Last move","Max km/h"],rows:det}]);
   mk("Data checks",[{title:"GPS devices not in Car Info",header:["Device name","Days"],rows:[...M.unknown.entries()]},{title:"IMEI in Car Info differs from the GPS system (matched by plate)",header:["Car","IMEI in GPS","IMEI in Car Info"],rows:[...M.imeiBad.values()]}]);
   const wb=X.utils.book_new();sheets.forEach(([n,ws])=>X.utils.book_append_sheet(wb,ws,n.slice(0,31)));
   const name=`GPS_report_${from===to?from:from+"_to_"+to}${M.fo?"_"+M.fo:""}${M.fl?"_"+M.fl:""}.xlsx`.replace(/[^\w.\-]/g,"_");
@@ -3743,41 +3733,38 @@ function vGps(){
   const pB=c=>`<button class="chipbtn" data-car="${esc(c._id)}"><span class="plate">${esc(c.plate)}</span></button>`;
   const km=L.reduce((a,x)=>a+x.km,0),cd=L.length*G.length||1;const sum=f=>L.reduce((a,x)=>a+(+f(x)||0),0);
   const label=from===to?fmtD(from):`${fmtD(from)} – ${fmtD(to)}`;
-  const h24=L.filter(x=>x.h24D).sort((a,b)=>b.h24D-a.h24D||b.out-a.out),night=L.filter(x=>x.nightD||x.h24D);
+  const nightCars=L.filter(x=>x.nightD).sort((a,b)=>b.nightD-a.nightD||b.nightMin-a.nightMin),dayCars=L.filter(x=>x.dayD);
   const stopAll=L.filter(x=>!x.act),stopSome=L.filter(x=>x.stop).sort((a,b)=>b.stop-a.stop||b.run-a.run);
   const low=L.filter(x=>x.low).sort((a,b)=>b.low-a.low||a.avg-b.avg),fast=L.filter(x=>x.overDays).sort((a,b)=>b.overTrips-a.overTrips||b.max-a.max);
   const byOwn=list=>{const m=new Map();list.forEach(x=>{const k=x.c.owner||"Not set";m.set(k,(m.get(k)||0)+1)});return[...m.entries()].sort((a,b)=>b[1]-a[1]).map(([k,v])=>`<span class="schip"><b>${v}</b> ${esc(k)}</span>`).join("")};
   const show=(k,list,n)=>S["gpsAll_"+k]?list:list.slice(0,n);const more=(k,list,n)=>list.length>n?`<p style="margin:8px 0 0"><button class="btn ghost" data-act="gpsmore" data-k="${k}" style="padding:4px 12px">${S["gpsAll_"+k]?`Show top ${n}`:`Show all ${list.length}`}</button></p>`:"";
-  const pmx=Math.max(1,...perOp.map(p=>p.day+p.night+p.h24+p.stop)),kmx=Math.max(1,...perOp.map(p=>p.km));const dl=d=>esc(fmtD(d).replace(/, \d{4}$/,""));
-  const gT=(title,list)=>`<section class="panel"><h2>${title}</h2><div class="tw"><table><thead><tr><th></th><th class="num">GPS cars</th><th class="num">Km</th><th class="num">Km / car / day</th><th class="num">Stopped car-days</th><th class="num">Day only</th><th class="num">Night only</th><th class="num">24-hour</th><th class="num">Trips over ${GPS_SPEED}</th></tr></thead><tbody>${list.map(y=>`<tr style="cursor:default"><td><strong>${esc(y.k)}</strong></td><td class="num">${y.cars}</td><td class="num">${fmtN(y.km)}</td><td class="num">${y.cars&&G.length?fmtN(y.km/(y.cars*G.length)):"—"}</td><td class="num">${y.stop||""}</td><td class="num">${y.dayD||""}</td><td class="num">${y.nightD||""}</td><td class="num">${y.h24D?`<span class="pill bad">${y.h24D}</span>`:""}</td><td class="num">${y.over||""}</td></tr>`).join("")}</tbody></table></div></section>`;
+  const fmx=Math.max(1,...perOp.map(p=>Math.max(p.day,p.night))),kmx=Math.max(1,...perOp.map(p=>p.km));const dl=d=>esc(fmtD(d).replace(/, \d{4}$/,""));
+  const gT=(title,list)=>`<section class="panel"><h2>${title}</h2><div class="tw"><table><thead><tr><th></th><th class="num">GPS cars</th><th class="num">Km</th><th class="num">Km / car / day</th><th class="num">Stopped car-days</th><th class="num">Day car-days</th><th class="num">Night car-days</th><th class="num">Km on night days</th><th class="num">Trips over ${GPS_SPEED}</th></tr></thead><tbody>${list.map(y=>`<tr style="cursor:default"><td><strong>${esc(y.k)}</strong></td><td class="num">${y.cars}</td><td class="num">${fmtN(y.km)}</td><td class="num">${y.cars&&G.length?fmtN(y.km/(y.cars*G.length)):"—"}</td><td class="num">${y.stop||""}</td><td class="num">${y.dayD||""}</td><td class="num">${y.nightD?`<span class="pill warn">${y.nightD}</span>`:""}</td><td class="num">${y.nightKm?fmtN(y.nightKm):""}</td><td class="num">${y.over||""}</td></tr>`).join("")}</tbody></table></div></section>`;
   return`<div class="toolbar"><label for="gpsFrom" class="sub">From</label>${sel("gpsFrom",from,dates.map(d=>[d,fmtD(d)]),"From")}<label for="gpsTo" class="sub">to</label>${sel("gpsTo",to,[...dates].reverse().map(d=>[d,fmtD(d)]),"To")}
-    ${sel("gpsOwn",M.fo,[["","All owners"],...uniq(fleet.map(c=>c.owner)).map(o=>[o,o])],"Owner")}${sel("gpsLoc",M.fl,[["","All locations"],...uniq(fleet.map(c=>c.location)).map(o=>[o,o])],"Location")}
-    ${sel("gpsGrace",String(S.gpsGrace||"0"),[["0","Grace: exact times"],["15","Grace: 15 min"],["30","Grace: 30 min"],["60","Grace: 60 min"]],"Grace minutes")}${up}
+    ${sel("gpsOwn",M.fo,[["","All owners"],...uniq(fleet.map(c=>c.owner)).map(o=>[o,o])],"Owner")}${sel("gpsLoc",M.fl,[["","All locations"],...uniq(fleet.map(c=>c.location)).map(o=>[o,o])],"Location")}${up}
     ${!S.perm||S.perm.export?`<button class="btn" data-act="gpsrep">⬇ GPS report</button>`:""}<span class="count">${G.length} uploaded day${G.length>1?"s":""} in this period · ${dates.length} kept</span></div>
-  <p class="sub" style="margin:-4px 0 12px">All uploaded days are joined into one timeline, so trips running past midnight are complete. <strong>Day</strong> 06:00–19:30 · <strong>Night</strong> 17:30–07:30 · <strong>24-hour</strong> = one continuous duty running from day into night (or night into day), or a day duty and a night duty on the same day. Trips are one duty until a break of 4 hours or more.${+S.gpsGrace?` Grace: ${+S.gpsGrace} minutes either side of each window.`:""}${M.lastComplete?"":` The night of ${fmtD(to)} completes when the next day’s file is uploaded.`}${M.legacy?` <span class="pill warn">${M.legacy} day${M.legacy>1?"s were":" was"} uploaded before trip times were saved — upload ${M.legacy>1?"them":"it"} again for day/night results</span>`:""}</p>
+  <p class="sub" style="margin:-4px 0 12px">All uploaded days are joined into one timeline. Each car-day is <strong>Day</strong> (driving fits 06:30–19:30) or <strong>Night</strong> (driving fits 18:00–08:00); if it fits neither, it goes to the window with more of its driving time. A car-day runs 06:00–06:00, so a night continues into the next morning. Moves under ${GPS_MOVE_KM} km are ignored.${M.lastComplete?"":` The night of ${fmtD(to)} completes when the next day’s file is uploaded.`}${M.legacy?` <span class="pill warn">${M.legacy} day${M.legacy>1?"s have":" has"} no trip times — upload ${M.legacy>1?"them":"it"} again for day / night results</span>`:""}</p>
   <div class="kpis">
    ${kpi(L.length,"GPS cars","",`data-jump="gps-list"`,label)}
    ${kpi(fmtN(km),"Total km","",`data-jump="gps-list"`,`${fmtN(km/cd)} km per car per day`)}
-   ${kpi(sum(x=>x.dayD),"Day-only car-days","t-ok",`data-jump="gps-pat"`,"06:00–19:30")}
-   ${kpi(sum(x=>x.nightD),"Night-only car-days",sum(x=>x.nightD)?"t-warn":"t-ok",`data-jump="gps-pat"`,"17:30–07:30")}
-   ${kpi(sum(x=>x.h24D),"24-hour car-days",sum(x=>x.h24D)?"t-bad":"t-ok",`data-jump="gps-pat"`,`${h24.length} car${h24.length===1?"":"s"}`)}
+   ${kpi(sum(x=>x.dayD),"Day car-days","t-ok",`data-jump="gps-pat"`,`06:30–19:30 · ${dayCars.length} cars`)}
+   ${kpi(sum(x=>x.nightD),"Night car-days",sum(x=>x.nightD)?"t-warn":"t-ok",`data-jump="gps-pat"`,`18:00–08:00 · ${nightCars.length} cars`)}
    ${kpi(sum(x=>x.stop),"Stopped car-days",sum(x=>x.stop)?"t-warn":"t-ok",`data-jump="gps-stop"`,`${stopAll.length} stopped all period`)}
    ${kpi(sum(x=>x.low),`Under ${GPS_LOW} km car-days`,sum(x=>x.low)?"t-warn":"t-ok",`data-jump="gps-low"`,`${low.length} cars`)}
    ${kpi(sum(x=>x.overTrips),`Trips over ${GPS_SPEED} km/h`,fast.length?"t-bad":"t-ok",`data-jump="gps-fast"`,`${fast.length} cars · top ${Math.max(0,...L.map(x=>x.max))} km/h`)}
   </div>
-  ${km<1&&G.some(g=>g.cars.length)?`<p class="notice bad"><strong>The uploaded GPS days have no kilometres</strong>, so every car shows as stopped. The files were probably read in a format the portal didn’t recognise — upload them again with this version; the upload window now shows the km before saving.</p>`:""}
+  ${km<1&&G.some(g=>g.cars.length)?`<p class="notice bad"><strong>The uploaded GPS days have no kilometres</strong>, so every car shows as stopped. Upload the files again; the upload window shows the km before saving.</p>`:""}
   ${M.unknown.size?`<p class="notice">${M.unknown.size} GPS device${M.unknown.size>1?"s":""} not in Car Info: ${[...M.unknown.keys()].map(esc).join(", ")}.</p>`:""}
   ${M.imeiBad.size?`<details class="notice"><summary><strong>${M.imeiBad.size} car${M.imeiBad.size>1?"s have":" has"} a different IMEI in Car Info than in the GPS system</strong> (matched by plate; please update Car Info)</summary><div class="tw" style="margin-top:6px"><table><thead><tr><th>Car</th><th>IMEI in GPS</th><th>IMEI in Car Info</th></tr></thead><tbody>${[...M.imeiBad.values()].map(r=>`<tr style="cursor:default"><td>${esc(r[0])}</td><td>${esc(r[1])}</td><td>${esc(r[2])}</td></tr>`).join("")}</tbody></table></div></details>`:""}
-  <section class="panel hl" id="gps-pat"><h2>Day, night and 24-hour driving · ${label}</h2>
-   <div class="legend"><span><i style="background:var(--ok)"></i>Day only</span><span><i style="background:#D9822B"></i>Night only</span><span><i style="background:var(--bad)"></i>24-hour</span><span><i style="background:#93A1AE"></i>Stopped</span></div>
-   <div class="bars">${perOp.map(p=>`<div class="bar mbar cbar"><span>${dl(p.date)}</span><span class="track stack">${[[p.day,"var(--ok)","Day only"],[p.night,"#D9822B","Night only"],[p.h24,"var(--bad)","24-hour"],[p.stop,"#93A1AE","Stopped"]].filter(z=>z[0]).map(z=>`<span class="seg" style="width:${z[0]/pmx*100}%;background:${z[1]}" title="${z[2]}: ${z[0]}"></span>`).join("")}</span><span class="num">${fmtN(p.km)} km</span><span class="sub">${p.h24?`${p.h24} × 24-hour`:""}</span></div>`).join("")}</div>
-   <h3 class="dh3">Cars with night or 24-hour driving <span class="pill ${night.length?"warn":"ok"}">${night.length}</span></h3>
-   ${night.length?`<div class="chiprow">${byOwn(night)}</div><div class="tw"><table><thead><tr><th>Car</th><th>Car type</th><th>Owner</th><th>Location</th><th>Driver</th><th class="num">Day only</th><th class="num">Night only</th><th class="num">24-hour</th><th class="num">Hours outside 06:00–19:30</th><th class="num">Longest duty</th><th>Earliest start · latest finish</th></tr></thead><tbody>
-     ${show("pat",[...night].sort((a,b)=>b.h24D-a.h24D||b.nightD-a.nightD||b.out-a.out),10).map(x=>`<tr style="cursor:default"><td>${pB(x.c)}</td><td>${esc(typ(x.c))}</td><td>${esc(x.c.owner||"")}</td><td>${esc(x.c.location||"")}</td><td>${drv(x.c)}</td><td class="num">${x.dayD||""}</td><td class="num">${x.nightD?`<span class="pill warn">${x.nightD}</span>`:""}</td><td class="num">${x.h24D?`<span class="pill bad">${x.h24D}</span>`:""}</td><td class="num">${fmtMin(x.out)}</td><td class="num">${x.span?fmtMin(x.span):"—"}</td><td>${x.earliest!=null?clock(x.earliest+GPS_DAY_S):""} · ${x.latest!=null?clock(x.latest+GPS_DAY_S):""}</td></tr>`).join("")}
-    </tbody></table></div>${more("pat",night,10)}`:`<p class="okline">Every car drove only between 06:00 and 19:30.</p>`}
+  <section class="panel hl" id="gps-pat"><h2>Day and night driving · ${label}</h2>
+   <div class="legend"><span><i style="background:var(--ok)"></i>Day cars (06:30–19:30)</span><span><i style="background:#2B4A8C"></i>Night cars (18:00–08:00)</span></div>
+   <div class="bars">${perOp.map(p=>`<div class="bar mbar cbar"><span>${dl(p.date)}</span><span class="track" style="display:flex;flex-direction:column;gap:2px;height:auto;background:none"><span style="display:block;height:8px;border-radius:3px;width:${p.day/fmx*100}%;background:var(--ok)" title="Day driving: ${p.day} cars"></span><span style="display:block;height:8px;border-radius:3px;width:${p.night/fmx*100}%;background:#2B4A8C" title="Night driving: ${p.night} cars"></span></span><span class="num">${p.day} / ${p.night}</span><span class="sub">day / night cars${p.night?` · ${fmtN(p.nightKm)} km at night`:""}</span></div>`).join("")}</div>
+   <h3 class="dh3">Night cars <span class="pill ${nightCars.length?"warn":"ok"}">${nightCars.length}</span></h3>
+   ${nightCars.length?`<div class="chiprow">${byOwn(nightCars)}</div><div class="tw"><table><thead><tr><th>Car</th><th>Car type</th><th>Owner</th><th>Location</th><th>Driver</th><th class="num">Day days</th><th class="num">Night days</th><th class="num">Driving hours on night days</th><th class="num">Km on night days</th><th>Latest finish (night)</th></tr></thead><tbody>
+     ${show("pat",nightCars,10).map(x=>`<tr style="cursor:default"><td>${pB(x.c)}</td><td>${esc(typ(x.c))}</td><td>${esc(x.c.owner||"")}</td><td>${esc(x.c.location||"")}</td><td>${drv(x.c)}</td><td class="num">${x.dayD||""}</td><td class="num"><span class="pill warn">${x.nightD}</span></td><td class="num">${fmtMin(x.nightMin)}</td><td class="num">${fmtN(x.nightKm,1)}</td><td>${x.nLatest!=null?clock(x.nLatest+GPS_NIGHT_S):""}</td></tr>`).join("")}
+    </tbody></table></div>${more("pat",nightCars,10)}`:`<p class="okline">No night car-days in this period.</p>`}
   </section>
-  ${gT("By owner",gpsGroup(L,c=>c.owner))}${gT("By location",gpsGroup(L,c=>c.location))}
-  ${gT("By car type",gpsGroup(L,c=>typ(c)))}
+  ${gT("By owner",gpsGroup(L,c=>c.owner))}${gT("By location",gpsGroup(L,c=>c.location))}${gT("By car type",gpsGroup(L,c=>typ(c)))}
   <div class="cols">
    <section class="panel" id="gps-stop"><h2>Stopped · ${label} <span class="pill ${stopSome.length?"warn":"ok"}">${stopSome.length}</span></h2><p class="hint">Days with under ${GPS_MIN_KM} km or no GPS record, out of ${G.length} uploaded day${G.length>1?"s":""}.</p>
     ${stopSome.length?`<div class="chiprow">${byOwn(stopSome)}</div><ul class="att">${show("stop",stopSome,10).map(x=>`<li>${pB(x.c)}<div class="what">${esc(typ(x.c))}<small>${esc(x.c.owner||"")} · ${esc(x.c.location||"")}${x.c.driver?` · ${esc(x.c.driver)}`:""}${/workshop/i.test(x.c.health||"")?" · at workshop":""}${x.run>=2?` · ${x.run} days in a row to ${fmtD(to)}`:""}</small></div><span class="pill ${x.act?"warn":"bad"}">${x.stop}/${G.length} days</span></li>`).join("")}</ul>${more("stop",stopSome,10)}`:`<p class="okline">Every GPS car drove every day.</p>`}</section>
@@ -3790,8 +3777,8 @@ function vGps(){
    <section class="panel"><h2>Km per day</h2><div class="bars">${perOp.map(p=>`<div class="bar mbar cbar"><span>${dl(p.date)}</span><span class="track"><span class="fill" style="width:${p.km/kmx*100}%"></span></span><span class="num">${fmtN(p.km)}</span><span class="sub">${p.act} active</span></div>`).join("")}</div></section>
    <section class="panel"><h2>Most km · ${label}</h2>${dBars([...L].sort((a,b)=>b.km-a.km).slice(0,10).map(x=>({k:`${x.c.plate} · ${x.c.owner||""}`,v:Math.round(x.km),label:`${fmtN(x.km)} km · ${x.act}d`,id:x.c._id})),0,r=>`data-car="${esc(r.id)}"`)}</section>
   </div>
-  <section class="panel" id="gps-list"><h2>All GPS cars · ${label}</h2><div class="tw"><table><thead><tr><th>Car</th><th>Car type</th><th>Owner</th><th>Location</th><th class="num">Km</th><th class="num">Active days</th><th class="num">Stopped</th><th class="num">Avg km / day</th><th class="num">Day / Night / 24h</th><th class="num">Outside 06:00–19:30</th><th class="num">Max km/h</th></tr></thead><tbody>
-   ${[...L].sort((a,b)=>b.km-a.km).map(x=>`<tr style="cursor:default" class="${!x.act?"flag-warn":x.h24D?"flag-low":""}"><td>${pB(x.c)}</td><td>${esc(typ(x.c))}</td><td>${esc(x.c.owner||"")}</td><td>${esc(x.c.location||"")}</td><td class="num"><strong>${fmtN(x.km,1)}</strong></td><td class="num">${x.act}</td><td class="num">${x.stop||""}</td><td class="num">${x.act?fmtN(x.avg):"—"}</td><td class="num">${x.dayD} / ${x.nightD} / ${x.h24D}</td><td class="num">${x.out?fmtMin(x.out):""}</td><td class="num">${x.max>GPS_SPEED?`<span class="pill ${x.max>=100?"bad":"warn"}">${x.max}</span>`:x.max||""}</td></tr>`).join("")}
+  <section class="panel" id="gps-list"><h2>All GPS cars · ${label}</h2><div class="tw"><table><thead><tr><th>Car</th><th>Car type</th><th>Owner</th><th>Location</th><th class="num">Km</th><th class="num">Active days</th><th class="num">Stopped</th><th class="num">Avg km / day</th><th class="num">Day / night days</th><th class="num">Km on night days</th><th class="num">Max km/h</th></tr></thead><tbody>
+   ${[...L].sort((a,b)=>b.km-a.km).map(x=>`<tr style="cursor:default" class="${!x.act?"flag-warn":""}"><td>${pB(x.c)}</td><td>${esc(typ(x.c))}</td><td>${esc(x.c.owner||"")}</td><td>${esc(x.c.location||"")}</td><td class="num"><strong>${fmtN(x.km,1)}</strong></td><td class="num">${x.act}</td><td class="num">${x.stop||""}</td><td class="num">${x.act?fmtN(x.avg):"—"}</td><td class="num">${x.dayD} / ${x.nightD}</td><td class="num">${x.nightKm?fmtN(x.nightKm,1):""}</td><td class="num">${x.max>GPS_SPEED?`<span class="pill ${x.max>=100?"bad":"warn"}">${x.max}</span>`:x.max||""}</td></tr>`).join("")}
   </tbody></table></div></section>`;
 }
 /* ---------- Render ---------- */
@@ -4192,7 +4179,7 @@ document.addEventListener("click",e=>{
 });
 document.addEventListener("keydown",e=>{if(e.key==="Enter"&&e.target.id==="mplate"){S.mPlate=e.target.value.trim();S.mAllJobs=false;render();return}if(e.key!=="Enter")return;const tr=e.target.closest&&e.target.closest("tr[data-car],tr[data-group],tr[data-drv],[data-sdpick],[data-sfpick],[data-smpick]");if(tr)tr.click()});
 document.addEventListener("input",e=>{if(e.target.id==="q"){S.q=e.target.value;render()}else if(e.target.id==="uq"){S.uQ=e.target.value;render()}else if(e.target.id==="dq"){S.dQ=e.target.value;render()}else if(e.target.id==="accQ"){S.accQ=e.target.value;render()}else if(e.target.id==="accSearch"){accSearch(e.target.value)}else if(e.target.id==="mq"){S.mQ=e.target.value;S.mLimit=200;render()}});
-document.addEventListener("change",e=>{if(e.target.id==="carSort"){S.sort=e.target.value;S.dir=1;render();return}if(e.target.dataset&&e.target.dataset.acc&&e.target.dataset.acc!=="remove"){accChange(e.target);return}if(e.target.dataset&&e.target.dataset.sellpick){const n=new Set(S.sellList);const id=e.target.dataset.sellpick;if(e.target.checked)n.add(id);else n.delete(id);saveSellList(n);return}const id=e.target.id;if(["fOwner","fLoc","fBrand","fFlag","groupBy","uOwner","uFlag","uThr","uOff","mPeriod","mOwner","mCat","rMatch","rDays","rRout","sellGroup","gpsRep","gpsDate","gpsFrom","gpsTo","gpsGrace","gpsOwn","gpsLoc","gpsSort","accOwn","repMonth","repFrom","repTo","accPer","mRout","carSort","mMonth","majorAt","dOwner","dSup","dFlag"].includes(id)){S[id]=e.target.value;if(id==="groupBy")S.openGroup=null;render()}});
+document.addEventListener("change",e=>{if(e.target.id==="carSort"){S.sort=e.target.value;S.dir=1;render();return}if(e.target.dataset&&e.target.dataset.acc&&e.target.dataset.acc!=="remove"){accChange(e.target);return}if(e.target.dataset&&e.target.dataset.sellpick){const n=new Set(S.sellList);const id=e.target.dataset.sellpick;if(e.target.checked)n.add(id);else n.delete(id);saveSellList(n);return}const id=e.target.id;if(["fOwner","fLoc","fBrand","fFlag","groupBy","uOwner","uFlag","uThr","uOff","mPeriod","mOwner","mCat","rMatch","rDays","rRout","sellGroup","gpsRep","gpsDate","gpsFrom","gpsTo","gpsOwn","gpsLoc","gpsSort","accOwn","repMonth","repFrom","repTo","accPer","mRout","carSort","mMonth","majorAt","dOwner","dSup","dFlag"].includes(id)){S[id]=e.target.value;if(id==="groupBy")S.openGroup=null;render()}});
 document.addEventListener("toggle",e=>{const d=e.target;if(d&&d.dataset&&d.dataset.ov){if(d.open)S.ovOpen.add(d.dataset.ov);else S.ovOpen.delete(d.dataset.ov)}},true);
 $("#addBtn").addEventListener("click",()=>openForm());
 $("#exportBtn").addEventListener("click",()=>{if(S.perm&&!S.perm.export)return;exportAll()});
