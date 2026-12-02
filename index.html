@@ -3565,26 +3565,58 @@ function gpsFleet(){return active().filter(c=>String(c.imei||"").trim()||String(
 function gpsMatch(dev,imei){const p=npk(devPlate(dev));let c=p?S.cars.find(x=>npk(x.plate)===p):null; // plate in the device name first
   if(!c){const ci=String(imei||"").replace(/\D/g,"");c=ci?S.cars.find(x=>String(x.imei||"").replace(/\D/g,"")===ci)||null:null}return c}
 const imeiOff=(r,c)=>{const a=String(r.imei||"").replace(/\D/g,""),b=String((c&&c.imei)||"").replace(/\D/g,"");return a&&b&&a!==b}
+const GPS_MON={jan:1,feb:2,mar:3,apr:4,may:5,jun:6,jul:7,aug:8,sep:9,oct:10,nov:11,dec:12};
+function gDate(s){s=String(s||"");let m;
+  if((m=/(\d{4})[-\/.](\d{1,2})[-\/.](\d{1,2})/.exec(s)))return`${m[1]}-${pad(+m[2])}-${pad(+m[3])}`;
+  if((m=/(\d{1,2})[-\/.](\d{1,2})[-\/.](\d{4})/.exec(s))){const a=+m[1],b=+m[2];return a>12?`${m[3]}-${pad(b)}-${pad(a)}`:b>12?`${m[3]}-${pad(a)}-${pad(b)}`:`${m[3]}-${pad(b)}-${pad(a)}`}
+  if((m=/(\d{1,2})[-\s]([A-Za-z]{3})[A-Za-z]*[-\s,]+(\d{4})/.exec(s))&&GPS_MON[m[2].toLowerCase()])return`${m[3]}-${pad(GPS_MON[m[2].toLowerCase()])}-${pad(+m[1])}`;
+  return null}
+function gTime(v){ // "18:07:02", "6:07:02 PM", "2026-11-27 18:07:02", Excel time fraction → {min, date}
+  if(v==null||v==="")return null;
+  if(typeof v==="number"){if(v>=0&&v<1)return{min:v*1440,date:null};if(v>20000){const d=new Date(Math.round((v-25569)*864e5));return{min:(v%1)*1440,date:d.toISOString().slice(0,10)}}return null}
+  const s=String(v).trim();const m=/(\d{1,2}):(\d{2})(?::(\d{2}))?\s*([AaPp][Mm])?/.exec(s);if(!m)return null;
+  let h=+m[1];const ap=(m[4]||"").toLowerCase();if(ap==="pm"&&h<12)h+=12;if(ap==="am"&&h===12)h=0;if(h>23)return null;
+  return{min:h*60+(+m[2])+(+(m[3]||0))/60,date:gDate(s)}}
+const tStr=m=>`${pad(Math.floor(m/60))}:${pad(Math.floor(m%60))}:${pad(Math.round((m%1)*60)%60)}`;
+const gNum=v=>{const n=+String(v??"").replace(/,/g,"").replace(/[^\d.\-]/g,"");return isNaN(n)?0:n};
 function parseGpsWb(X,wb){
-  const sumName=wb.SheetNames.find(n=>/trips\s*\(\s*detail\s*\)/i.test(n))||wb.SheetNames[0];
+  const sumName=wb.SheetNames.find(n=>/trips\s*\(\s*detail\s*\)/i.test(n))||wb.SheetNames.find(n=>!/^\d+\./.test(n))||wb.SheetNames[0];
   const R=X.utils.sheet_to_json(wb.Sheets[sumName],{header:1,raw:false,defval:null,blankrows:false});
-  const title=String((R[0]||[])[0]||"");const dm=/(\d{4}-\d{2}-\d{2})/.exec(title);const date=dm?dm[1]:null;
-  const hi=R.findIndex(r=>r&&r.some(c=>/device\s*name/i.test(String(c||""))));if(hi<0)throw new Error("No “Device Name” column found in the Trips(Detail) sheet");
+  const title=R.slice(0,3).map(r=>(r||[]).filter(Boolean).join(" ")).join(" ");const tds=[...title.matchAll(/(\d{4}-\d{2}-\d{2})/g)].map(m=>m[1]);
+  const fileDate=tds[0]||null,fileEnd=tds[tds.length-1]||null;
+  const hi=R.findIndex(r=>r&&r.some(c=>/device\s*name|vehicle|plate/i.test(String(c||""))));if(hi<0)throw new Error("No “Device Name” column found in the Trips(Detail) sheet");
   const H=R[hi].map(h=>String(h||"").trim().toLowerCase());const col=re=>H.findIndex(h=>re.test(h));
-  const iNo=col(/^no\.?$/),iDev=col(/device\s*name/),iImei=col(/imei/),iDur=col(/^duration/),iKm=col(/mileage/),iAvg=col(/average\s*speed/),iMax=col(/max/);
-  const cars=[];
-  for(let i=hi+1;i<R.length;i++){const r=R[i];if(!r)continue;const no=String(r[iNo]??"").trim();if(!/^\d+$/.test(no))break;
+  const iNo=col(/^no\.?$|^#$|^s\.?no/),iDev=col(/device\s*name|vehicle|plate/),iImei=col(/imei/),iDur=col(/^duration|travel\s*time|driving\s*time/),iKm=col(/mileage|distance|\bkm\b/),iAvg=col(/average\s*speed|avg/),iMax=col(/max/);
+  const cars=[];const bad=new Set();
+  for(let i=hi+1;i<R.length;i++){const r=R[i];if(!r)continue;const no=iNo>=0?String(r[iNo]??"").trim():String(cars.length+1);if(iNo>=0&&!/^\d+$/.test(no))break;
     const dev=String(r[iDev]||"").trim();if(!dev)continue;
-    const x={no:+no,device:dev,imei:String(r[iImei]||"").trim(),km:+String(r[iKm]||0).replace(/,/g,"")||0,durMin:hms(r[iDur]),avg:+r[iAvg]||0,max:+r[iMax]||0,trips:0,first:"",last:"",night:0,area:"",over:0,t:[]};
-    const sn=wb.SheetNames.find(n=>n.startsWith(`${no}.`));
-    if(sn){const T=X.utils.sheet_to_json(wb.Sheets[sn],{header:1,raw:false,defval:null,blankrows:false});const areas=new Map();
-      T.forEach(t=>{if(!t)return;const st=String(t[0]||""),en=String(t[2]||"");if(!/^\d{2}:\d{2}:\d{2}$/.test(st))return;x.trips++;x.t.push([st,/^\d{2}:\d{2}:\d{2}$/.test(en)?en:"",Math.round((+String(t[4]||0).replace(/,/g,""))*100)/100,+String(t[7]||0).replace(/,/g,"")||0]);
-        if(!x.first||st<x.first)x.first=st;if(/^\d{2}:\d{2}:\d{2}$/.test(en)&&(!x.last||en>x.last))x.last=en;if(st>="22:00"||st<"05:00")x.night++;if((+String(t[7]||0).replace(/,/g,""))>GPS_SPEED)x.over++;
-        const loc=String(t[1]||"").split(",").map(s=>s.trim()).filter(s=>s&&!/^myanmar$/i.test(s)&&!/^\d+$/.test(s));const a=loc[loc.length-1];if(a)areas.set(a,(areas.get(a)||0)+1)});
-      x.area=[...areas.entries()].sort((a,b)=>b[1]-a[1]).map(e=>e[0])[0]||""}
+    const x={no:+no,device:dev,imei:iImei>=0?String(r[iImei]||"").trim():"",sumKm:iKm>=0?gNum(r[iKm]):0,durMin:iDur>=0?hms(r[iDur]):0,avg:iAvg>=0?gNum(r[iAvg]):0,sumMax:iMax>=0?gNum(r[iMax]):0,trips:[]};
+    const sn=wb.SheetNames.find(n=>n.startsWith(`${no}.`))||wb.SheetNames.find(n=>n!==sumName&&npk(n).includes(npk(dev)));
+    if(sn){const T=X.utils.sheet_to_json(wb.Sheets[sn],{header:1,raw:false,defval:null,blankrows:false});
+      const th=T.findIndex(t=>t&&t.some(c=>/start\s*time/i.test(String(c||""))));const TH=th>=0?T[th].map(h=>String(h||"").trim().toLowerCase()):[];
+      const tc=(re,d)=>{const k=TH.findIndex(h=>re.test(h));return k>=0?k:d};
+      const cS=tc(/start\s*time/,0),cSL=tc(/start\s*loc/,1),cE=tc(/end\s*time/,2),cK=tc(/mileage|distance|km/,4),cM=tc(/max/,7);
+      let cur=null;
+      T.forEach((t,ri)=>{if(!t||ri<=th)return;const c0=t[cS];
+        const onlyDate=gDate(c0)&&!/\d{1,2}:\d{2}/.test(String(c0||""))&&t.filter(v=>v!=null&&v!=="").length<=2;if(onlyDate){cur=gDate(c0);return}
+        const st=gTime(c0);if(!st){if(c0!=null&&String(c0).trim()&&!/start|total|max|mileage|fuel|trip|travel|average/i.test(String(c0)))bad.add(String(c0));return}
+        const en=gTime(t[cE]);const d=st.date||cur||fileDate;
+        const loc=String(t[cSL]||"").split(",").map(s=>s.trim()).filter(s=>s&&!/^myanmar$/i.test(s)&&!/^\d+$/.test(s));
+        x.trips.push({d,s:st.min,e:en?en.min:st.min,ed:en&&en.date?en.date:null,km:gNum(t[cK]),max:gNum(t[cM]),area:loc[loc.length-1]||""})})}
     cars.push(x)}
   if(!cars.length)throw new Error("No car rows found under the header");
-  return{date,cars};
+  // split by day (a file can hold one or several days)
+  const dset=new Set();cars.forEach(c=>c.trips.forEach(t=>t.d&&dset.add(t.d)));if(fileDate)dset.add(fileDate);
+  let dates=[...dset].sort();if(fileDate&&fileEnd&&fileEnd>fileDate){dates=dates.filter(d=>d>=fileDate&&d<=fileEnd)}
+  const single=dates.length<=1;
+  const days=dates.map(date=>({date,cars:cars.map(c=>{const T=c.trips.filter(t=>(t.d||fileDate)===date);
+    const tkm=T.reduce((a,t)=>a+t.km,0);const km=single&&c.sumKm>0?c.sumKm:tkm;const areas=new Map();T.forEach(t=>t.area&&areas.set(t.area,(areas.get(t.area)||0)+1));
+    const ts=T.map(t=>t.s),te=T.map(t=>{let e=t.e;if(t.ed&&t.ed>date)e+=1440;else if(e<t.s)e+=1440;return e});
+    return{device:c.device,imei:c.imei,km:Math.round(km*100)/100,durMin:single?c.durMin:Math.round(T.reduce((a,t,i)=>a+(te[i]-ts[i]),0)),avg:single?c.avg:0,max:T.length?Math.max(0,...T.map(t=>t.max)):(single?c.sumMax:0),
+      trips:T.length,first:ts.length?tStr(Math.min(...ts)):"",last:te.length?tStr(Math.max(...te)%1440):"",night:T.filter(t=>t.s>=1320||t.s<300).length,over:T.filter(t=>t.max>GPS_SPEED).length,
+      area:[...areas.entries()].sort((a,b)=>b[1]-a[1]).map(e=>e[0])[0]||"",t:T.map((t,i)=>[tStr(t.s),tStr(te[i]%1440),Math.round(t.km*100)/100,t.max])}})}));
+  const tripsRead=cars.reduce((a,c)=>a+c.trips.length,0);
+  return{date:fileDate,days,single,tripsRead,bad:[...bad].slice(0,5),sumKm:cars.reduce((a,c)=>a+c.sumKm,0)};
 }
 async function onGpsUpload(file){
   const dl=$("#upDlg");dl.style.width="min(900px,calc(100vw - 24px))";
@@ -3593,23 +3625,30 @@ async function onGpsUpload(file){
   let P;try{const X=await loadXLSX();const wb=X.read(new Uint8Array(await file.arrayBuffer()),{type:"array"});P=parseGpsWb(X,wb)}
   catch(e){dl.innerHTML=head+`<div class="db"><p class="form-err">${esc(e.message||String(e))}</p></div>`;return}
   let date=P.date||isoD(new Date(Date.now()-DAY));
-  const paint=()=>{const ex=(S.gps||[]).find(g=>g.date===date);const fleet=gpsFleet();
-    const rows=P.cars.map(x=>({...x,c:gpsMatch(x.device,x.imei)}));const unk=rows.filter(r=>!r.c);
-    const act=new Set(rows.filter(r=>r.c&&r.km>=GPS_MIN_KM).map(r=>r.c._id));
-    dl.innerHTML=head+`<div class="db"><p style="margin-top:0">Date of the data: <input type="date" id="gpsUpDate" value="${esc(date)}"> ${P.date?`<span class="sub">(from the file title)</span>`:`<span class="pill warn">not found in the file, please check</span>`}</p>
-      <div class="kpis sm">${kpi(rows.length,"Cars in the file","","")}${kpi(fmtN(rows.reduce((a,r)=>a+r.km,0)),"Total km","","")}${kpi(act.size,"Active (≥1 km)","","")}${kpi(Math.max(0,fleet.length-act.size),"Stopped (of "+fleet.length+" GPS cars)","","")}${kpi(rows.filter(r=>r.max>GPS_SPEED).length,`Over ${GPS_SPEED} km/h`,"","")}</div>
-      ${unk.length?`<p class="notice">${unk.length} device${unk.length>1?"s are":" is"} not in Car Info (no matching IMEI or plate): ${unk.map(r=>esc(r.device)).join(", ")}. They are saved but have no car type, owner or location.</p>`:""}
-      ${ex?`<p class="notice">${esc(fmtD(date))} was already uploaded; saving replaces it.</p>`:""}</div>
-      <div class="df"><span class="form-err" id="upErr"></span><button class="btn" data-close>Cancel</button><button class="btn primary" id="gpsSave">Save ${esc(fmtD(date))}</button></div>`;
-    $("#gpsUpDate").addEventListener("change",e=>{date=e.target.value||date;paint()});
+  const paint=()=>{const fleet=gpsFleet();
+    const days=P.single?[{date,cars:(P.days[0]||{cars:[]}).cars}]:P.days;
+    const info=days.map(d=>{const rows=d.cars.map(x=>({...x,c:gpsMatch(x.device,x.imei)}));const act=new Set(rows.filter(r=>r.c&&r.km>=GPS_MIN_KM).map(r=>r.c._id));
+      return{date:d.date,rows,act:act.size,km:rows.reduce((a,r)=>a+r.km,0),trips:rows.reduce((a,r)=>a+r.trips,0),unk:rows.filter(r=>!r.c),ex:(S.gps||[]).some(g=>g.date===d.date)}});
+    const totKm=info.reduce((a,i)=>a+i.km,0);const unk=[...new Set(info.flatMap(i=>i.unk.map(r=>r.device)))];
+    dl.innerHTML=head+`<div class="db">
+      ${P.single?`<p style="margin-top:0">Date of the data: <input type="date" id="gpsUpDate" value="${esc(date)}"> ${P.date?`<span class="sub">(from the file title)</span>`:`<span class="pill warn">not found in the file, please check</span>`}</p>`:`<p style="margin-top:0">This file holds <strong>${days.length} days</strong> (${esc(fmtD(days[0].date))} – ${esc(fmtD(days[days.length-1].date))}). Each day is saved separately.</p>`}
+      <div class="tw"><table><thead><tr><th>Day</th><th class="num">Cars in file</th><th class="num">Active (≥${GPS_MIN_KM} km)</th><th class="num">Stopped (of ${fleet.length})</th><th class="num">Total km</th><th class="num">Trips read</th><th></th></tr></thead><tbody>
+       ${info.map(i=>`<tr style="cursor:default"><td>${esc(fmtD(i.date))}</td><td class="num">${i.rows.length}</td><td class="num">${i.act}</td><td class="num">${Math.max(0,fleet.length-i.act)}</td><td class="num">${fmtN(i.km)}</td><td class="num">${fmtN(i.trips)}</td><td>${i.ex?`<span class="pill warn">replaces</span>`:`<span class="pill ok">new</span>`}</td></tr>`).join("")}
+      </tbody></table></div>
+      ${totKm<1?`<p class="notice bad"><strong>No kilometres could be read from this file.</strong> Saving would show every car as stopped. Please send this file to your portal admin so the format can be added.${P.bad.length?` Unreadable trip times, e.g. ${P.bad.map(x=>`“${esc(x)}”`).join(", ")}.`:""}</p>`:""}
+      ${totKm>=1&&!P.tripsRead?`<p class="notice">Km were read, but no trip times — day / night / 24-hour can’t be worked out for this file.${P.bad.length?` Unreadable times, e.g. ${P.bad.map(x=>`“${esc(x)}”`).join(", ")}.`:""}</p>`:""}
+      ${unk.length?`<p class="notice">${unk.length} device${unk.length>1?"s are":" is"} not in Car Info (no matching plate or IMEI): ${unk.map(esc).join(", ")}.</p>`:""}
+      ${fleet.length&&info.every(i=>i.act===0)&&totKm>=1?`<p class="notice bad">None of the cars in this file matched a GPS car in Car Info. Check that the Car Info sheet is loaded (Settings → Data sources).</p>`:""}</div>
+      <div class="df"><span class="form-err" id="upErr"></span><button class="btn" data-close>Cancel</button><button class="btn primary" id="gpsSave"${totKm<1?" disabled":""}>Save ${days.length>1?days.length+" days":esc(fmtD(date))}</button></div>`;
+    const ud=$("#gpsUpDate");if(ud)ud.addEventListener("change",e=>{date=e.target.value||date;paint()});
     $("#gpsSave").addEventListener("click",async()=>{const b=$("#gpsSave");b.disabled=true;const err=$("#upErr");
       try{let by="";try{by=S.user?(await S.user.id())||"":""}catch(_){}
-        const cars=rows.map(r=>({device:r.device,imei:r.imei,plate:r.c?r.c.plate:devPlate(r.device),carId:r.c?r.c._id:null,km:Math.round(r.km*100)/100,durMin:Math.round(r.durMin),avg:r.avg,max:r.max,trips:r.trips,first:r.first,last:r.last,night:r.night,area:r.area,over:r.over||0,t:r.t||[]}));
-        await S.db.collection("gps").doc(date).set({date,file:file.name,uploadedAt:new Date().toISOString(),by,fleetSize:gpsFleet().length,cars});
+        for(const i of info){const cars=i.rows.map(r=>({device:r.device,imei:r.imei,plate:r.c?r.c.plate:devPlate(r.device),carId:r.c?r.c._id:null,km:r.km,durMin:Math.round(r.durMin||0),avg:r.avg,max:r.max,trips:r.trips,first:r.first,last:r.last,night:r.night,area:r.area,over:r.over||0,t:r.t||[]}));
+          await S.db.collection("gps").doc(i.date).set({date:i.date,file:file.name,uploadedAt:new Date().toISOString(),by,fleetSize:fleet.length,cars});err.style.color="var(--muted)";err.textContent=`Saved ${fmtD(i.date)}…`}
         if(S.perm&&S.perm.del){const cut=isoD(new Date(Date.now()-GPS_KEEP_DAYS*DAY));for(const g of (S.gps||[]).filter(g=>g.date<cut)){try{await S.db.collection("gps").doc(g._id).delete()}catch(_){}}}
-        await logIt("Edited","GPS",`Uploaded GPS ${date}: ${cars.length} cars, ${fmtN(cars.reduce((a,r)=>a+r.km,0))} km`);
-        dl.close();S.gpsDate=date;S.gpsTo="";toast(`GPS ${fmtD(date)} saved`);if(location.hash!=="#gps")location.hash="gps";else render()}
-      catch(e){err.textContent=writeErr(e);b.disabled=false}})};
+        await logIt("Edited","GPS",`Uploaded GPS ${info.map(i=>i.date).join(", ")}: ${fmtN(totKm)} km`);
+        dl.close();S.gpsTo="";toast(`GPS saved: ${info.map(i=>fmtD(i.date)).join(", ")}`);if(location.hash!=="#gps")location.hash="gps";else render()}
+      catch(e){err.style.color="";err.textContent=writeErr(e);b.disabled=false}})};
   paint();
 }
 /* ---------- GPS: combined period model (all uploaded days joined) ---------- */
@@ -3726,6 +3765,7 @@ function vGps(){
    ${kpi(sum(x=>x.low),`Under ${GPS_LOW} km car-days`,sum(x=>x.low)?"t-warn":"t-ok",`data-jump="gps-low"`,`${low.length} cars`)}
    ${kpi(sum(x=>x.overTrips),`Trips over ${GPS_SPEED} km/h`,fast.length?"t-bad":"t-ok",`data-jump="gps-fast"`,`${fast.length} cars · top ${Math.max(0,...L.map(x=>x.max))} km/h`)}
   </div>
+  ${km<1&&G.some(g=>g.cars.length)?`<p class="notice bad"><strong>The uploaded GPS days have no kilometres</strong>, so every car shows as stopped. The files were probably read in a format the portal didn’t recognise — upload them again with this version; the upload window now shows the km before saving.</p>`:""}
   ${M.unknown.size?`<p class="notice">${M.unknown.size} GPS device${M.unknown.size>1?"s":""} not in Car Info: ${[...M.unknown.keys()].map(esc).join(", ")}.</p>`:""}
   ${M.imeiBad.size?`<details class="notice"><summary><strong>${M.imeiBad.size} car${M.imeiBad.size>1?"s have":" has"} a different IMEI in Car Info than in the GPS system</strong> (matched by plate; please update Car Info)</summary><div class="tw" style="margin-top:6px"><table><thead><tr><th>Car</th><th>IMEI in GPS</th><th>IMEI in Car Info</th></tr></thead><tbody>${[...M.imeiBad.values()].map(r=>`<tr style="cursor:default"><td>${esc(r[0])}</td><td>${esc(r[1])}</td><td>${esc(r[2])}</td></tr>`).join("")}</tbody></table></div></details>`:""}
   <section class="panel hl" id="gps-pat"><h2>Day, night and 24-hour driving · ${label}</h2>
