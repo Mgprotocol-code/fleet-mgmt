@@ -3653,7 +3653,7 @@ async function onGpsUpload(file){
 }
 /* ---------- GPS: combined period model (all uploaded days joined) ---------- */
 const GPS_MOVE_KM=0.5,GPS_DAY_S=6*60+30,GPS_DAY_E=19*60+30,GPS_NIGHT_S=18*60,GPS_NIGHT_E=8*60; // day 06:30–19:30 · night 18:00–08:00 (next morning)
-const hmMin=t=>{const m=/^(\d{1,2}):(\d{2})(?::(\d{2}))?$/.exec(String(t||"").trim());return m?(+m[1])*60+(+m[2])+(+(m[3]||0))/60:null};
+const hmMin=t=>{const g=gTime(t);return g?g.min:null};
 const dIdx=d=>Math.round(Date.parse(d+"T00:00:00Z")/864e5),idxD=i=>new Date(i*864e5).toISOString().slice(0,10);
 const clock=m=>{m=((m%1440)+1440)%1440;return`${pad(Math.floor(m/60))}:${pad(Math.floor(m%60))}`};
 const ovl=(s,e,a,b)=>Math.max(0,Math.min(e,b)-Math.max(s,a));
@@ -3664,18 +3664,21 @@ function gpsModel(){
   const fo=S.gpsOwn||"",fl=S.gpsLoc||"";const inF=c=>c&&(!fo||c.owner===fo)&&(!fl||c.location===fl);
   const carOf=r=>(r.carId&&S.cars.find(c=>c._id===r.carId))||S.cars.find(c=>npk(c.plate)===npk(r.plate))||gpsMatch(r.device,r.imei);
   const P=new Map();gpsFleet().filter(c=>(!fo&&!fl)||inF(c)).forEach(c=>P.set(c._id,{c,km:0,days:new Map(),trips:[]}));
-  const unknown=new Map(),imeiBad=new Map();let legacy=0;
-  const add=(g,inRange)=>{const di=dIdx(g.date);if(inRange&&!g.cars.some(r=>Array.isArray(r.t)&&r.t.length))legacy++;
+  const unknown=new Map(),imeiBad=new Map();let legacy=0,approx=0,noTimes=0;
+  const add=(g,inRange)=>{const di=dIdx(g.date);if(inRange&&!g.cars.some(r=>Array.isArray(r.t)&&r.t.length)){legacy++;if(!g.cars.some(r=>r.first))noTimes++}
     g.cars.forEach(r=>{const c=carOf(r);if(!c){if(inRange)unknown.set(r.device,(unknown.get(r.device)||0)+1);return}if((fo||fl)&&!inF(c))return;if(inRange&&imeiOff(r,c))imeiBad.set(c._id,[c.plate,r.imei,c.imei]);
       let x=P.get(c._id);if(!x){if(!inRange)return;x={c,km:0,days:new Map(),trips:[]};P.set(c._id,x)}
       if(inRange){x.km+=+r.km||0;x.days.set(g.date,{km:+r.km||0,max:+r.max||0,over:r.over||0,hasT:Array.isArray(r.t)&&r.t.length>0})}
-      (r.t||[]).forEach(t=>{const s=hmMin(t[0]),e0=hmMin(t[1]);if(s==null)return;let e=e0==null?s:e0;if(e<s)e+=1440;if(!inRange&&s>=GPS_NIGHT_E)return;x.trips.push({s:di*1440+s,e:di*1440+e,km:+t[2]||0,max:+t[3]||0,next:!inRange})})})};
+      const TL=Array.isArray(r.t)&&r.t.length?r.t:(r.first&&(+r.km||0)>=GPS_MIN_KM?[[r.first,r.last||r.first,+r.km||0,+r.max||0]]:[]); // older uploads: first–last move of the day
+      if(!(Array.isArray(r.t)&&r.t.length)&&TL.length)approx++;
+      TL.forEach(t=>{const s=hmMin(t[0]),e0=hmMin(t[1]);if(s==null)return;let e=e0==null?s:e0;if(e<s)e+=1440;if(!inRange&&s>=GPS_NIGHT_E)return;x.trips.push({s:di*1440+s,e:di*1440+e,km:+t[2]||0,max:+t[3]||0,next:!inRange})})})};
   G.forEach(g=>add(g,true));if(next)add(next,false); // next day's morning completes the last night
   const o0=dIdx(from),o1=dIdx(to);
   P.forEach(x=>{x.trips.sort((a,b)=>a.s-b.s);const T=[];x.trips.forEach(t=>{const p=T[T.length-1];if(p&&t.s-p.e<=2&&Math.floor(p.s/1440)!==Math.floor(t.s/1440)){p.e=Math.max(p.e,t.e);p.km+=t.km;p.max=Math.max(p.max,t.max)}else T.push({...t})});x.trips=T;
     x.od=new Map();
     const M2=T.filter(t=>t.km>=GPS_MOVE_KM); // ignore parking moves
-    const byOp=new Map();M2.forEach(t=>{const op=Math.floor((t.s-360)/1440);if(op<o0||op>o1)return;if(!byOp.has(op))byOp.set(op,[]);byOp.get(op).push(t)}); // a car-day runs 06:00–06:00
+    const spells=[];M2.forEach(t=>{const sp=spells[spells.length-1];if(sp&&t.s-sp.e<240){sp.e=Math.max(sp.e,t.e);sp.T.push(t)}else spells.push({s:t.s,e:t.e,T:[t]})}); // a break of 4 h+ starts a new spell
+    const byOp=new Map();spells.forEach(sp=>{const op=Math.floor(((sp.s+sp.e)/2-360)/1440);if(op<o0||op>o1)return;if(!byOp.has(op))byOp.set(op,[]);byOp.get(op).push(...sp.T)}); // a spell counts on the day it mostly falls in
     byOp.forEach((ts,d)=>{const F=Math.min(...ts.map(t=>t.s)),E=Math.max(...ts.map(t=>t.e));const D=d*1440;
       const fitDay=F>=D+GPS_DAY_S&&E<=D+GPS_DAY_E,fitNight=(F>=D+GPS_NIGHT_S&&E<=D+1440+GPS_NIGHT_E)||(F>=D-1440+GPS_NIGHT_S&&E<=D+GPS_NIGHT_E);
       let dm=0,nm=0;ts.forEach(t=>{dm+=ovl(t.s,t.e,D+GPS_DAY_S,D+GPS_DAY_E);nm+=ovl(t.s,t.e,D-1440+GPS_NIGHT_S,D+GPS_NIGHT_E)+ovl(t.s,t.e,D+GPS_NIGHT_S,D+1440+GPS_NIGHT_E)});
@@ -3685,7 +3688,7 @@ function gpsModel(){
     const ds=G.map(g=>x.days.get(g.date)||{km:0,max:0,over:0});
     x.act=ds.filter(d=>d.km>=GPS_MIN_KM).length;x.stop=G.length-x.act;x.low=ds.filter(d=>d.km>=GPS_MIN_KM&&d.km<GPS_LOW).length;x.avg=x.act?x.km/x.act:0;
     x.max=Math.max(0,...ds.map(d=>d.max));x.overDays=ds.filter(d=>d.max>GPS_SPEED).length;
-    x.overTrips=G.reduce((a,g)=>{const dd=x.days.get(g.date);if(!dd)return a;if(dd.hasT)return a+x.trips.filter(t=>!t.next&&Math.floor(t.s/1440)===dIdx(g.date)&&t.max>GPS_SPEED).length;return a+(dd.over||0)},0);
+    x.overTrips=G.reduce((a,g)=>{const dd=x.days.get(g.date);if(!dd)return a;if(dd.hasT)return a+x.trips.filter(t=>!t.next&&Math.floor(t.s/1440)===dIdx(g.date)&&t.max>GPS_SPEED).length;return a+(dd.over||(dd.max>GPS_SPEED?1:0))},0);
     const v=[...x.od.values()];x.dayD=v.filter(d=>d.dayTrips>0).length;x.nightD=v.filter(d=>d.nightTrips>0).length;
     x.dayMin=v.reduce((a,d)=>a+d.dayMin,0);x.nightMin=v.reduce((a,d)=>a+d.nightMin,0);x.dayKm=v.reduce((a,d)=>a+d.dayKm,0);x.nightKm=v.reduce((a,d)=>a+d.nightKm,0);
     const nl=v.filter(d=>d.pat==="night");x.nLatest=nl.length?Math.max(...nl.map(d=>((d.nLast-GPS_NIGHT_S)%1440+1440)%1440)):null;
@@ -3693,7 +3696,7 @@ function gpsModel(){
   const L=[...P.values()];
   const perOp=[];for(let o=o0;o<=o1;o++){const c={o,date:idxD(o),day:0,night:0,km:0,act:0,stop:0,dayKm:0,nightKm:0};const g=G.find(z=>z.date===c.date);
     L.forEach(x=>{const d=x.od.get(o);if(d){if(d.dayTrips)c.day++;if(d.nightTrips)c.night++;c.dayKm+=d.dayKm;c.nightKm+=d.nightKm}if(g){const dd=x.days.get(g.date);if(dd&&dd.km>=GPS_MIN_KM){c.act++;c.km+=dd.km}else c.stop++}});perOp.push(c)}
-  return{all,dates,from,to,G,L,perOp,unknown,imeiBad,legacy,lastComplete:!!next,fo,fl,inF};
+  return{all,dates,from,to,G,L,perOp,unknown,imeiBad,legacy,approx,noTimes,lastComplete:!!next,fo,fl,inF};
 }
 function gpsGroup(L,f){const m=new Map();L.forEach(x=>{const k=f(x.c)||"Not set";const y=m.get(k)||{k,cars:0,km:0,act:0,stop:0,low:0,dayD:0,nightD:0,nightKm:0,nightMin:0,over:0};y.cars++;y.km+=x.km;y.act+=x.act;y.stop+=x.stop;y.low+=x.low;y.dayD+=x.dayD;y.nightD+=x.nightD;y.nightKm+=x.nightKm;y.nightMin+=x.nightMin;y.over+=x.overTrips;m.set(k,y)});return[...m.values()].sort((a,b)=>b.km-a.km)}
 async function genGpsReport(){
@@ -3704,7 +3707,7 @@ async function genGpsReport(){
     const ws=X.utils.aoa_to_sheet(aoa);const w=[];aoa.forEach(r=>r.length>1&&r.forEach((v,i)=>{w[i]=Math.min(40,Math.max(w[i]||8,String(v??"").length+2))}));ws["!cols"]=w.map(x=>({wch:x||12}));
     Object.keys(ws).forEach(k=>{if(k[0]==="!")return;const c=ws[k];if(c.t==="n"&&!Number.isInteger(c.v))c.z="#,##0.0";else if(c.t==="n"&&Math.abs(c.v)>=1000)c.z="#,##0"});sheets.push([name,ws])};
   const tot=f=>L.reduce((a,x)=>a+(+f(x)||0),0);const base=x=>[x.c.plate,typ(x.c),x.c.owner||"",x.c.location||"",drv(x.c)];const bH=["Car","Car type","Owner","Location","Driver"];
-  mk("Summary",[{title:`GPS report — ${label} (${G.length} uploaded day${G.length>1?"s":""})`,note:`Generated ${fmtD(isoD(today()))} · ${filt} · each car-day is Day (driving fits 06:30–19:30) or Night (fits 18:00–08:00), otherwise the window with more driving time · car-day 06:00–06:00 · moves under ${GPS_MOVE_KM} km ignored · stopped = under ${GPS_MIN_KM} km · low use = under ${GPS_LOW} km · overspeed = over ${GPS_SPEED} km/h`,
+  mk("Summary",[{title:`GPS report — ${label} (${G.length} uploaded day${G.length>1?"s":""})`,note:`Generated ${fmtD(isoD(today()))} · ${filt} · each car-day is Day (driving fits 06:30–19:30) or Night (fits 18:00–08:00), otherwise the window with more driving time · a spell (break of 4 h+ starts a new one) counts on the day it mostly falls in · moves under ${GPS_MOVE_KM} km ignored · stopped = under ${GPS_MIN_KM} km · low use = under ${GPS_LOW} km · overspeed = over ${GPS_SPEED} km/h`,
      header:["Item","Value"],rows:[["GPS cars",L.length],["Total km",r1(tot(x=>x.km))],["Km per car per day",L.length&&G.length?r1(tot(x=>x.km)/(L.length*G.length)):""],["Active car-days",tot(x=>x.act)],["Stopped car-days",tot(x=>x.stop)],["Cars stopped the whole period",L.filter(x=>!x.act).length],
        ["Day car-days (06:30–19:30)",tot(x=>x.dayD)],["Night car-days (18:00–08:00)",tot(x=>x.nightD)],["Cars with night car-days",L.filter(x=>x.nightD).length],["Driving hours on night days",r1(tot(x=>x.nightMin)/60)],["Km on night days",r1(tot(x=>x.nightKm))],
        [`Car-days under ${GPS_LOW} km`,tot(x=>x.low)],[`Trips over ${GPS_SPEED} km/h`,tot(x=>x.overTrips)],[`Cars over ${GPS_SPEED} km/h`,L.filter(x=>x.overDays).length],["Highest speed",Math.max(0,...L.map(x=>x.max))]]},
@@ -3719,7 +3722,7 @@ async function genGpsReport(){
   mk("All cars",[{title:`All GPS cars — ${label}`,header:[...bH,"Total km","Active days","Stopped days","Average km per active day",`Under ${GPS_LOW} km days`,"Day days","Night days","Driving hours (night days)","Km (night days)",`Trips over ${GPS_SPEED}`,"Highest km/h"],
     rows:[...L].sort((a,b)=>b.km-a.km).map(x=>[...base(x),r1(x.km),x.act,x.stop,r1(x.avg),x.low,x.dayD,x.nightD,r1(x.nightMin/60),r1(x.nightKm),x.overTrips,x.max||""])}]);
   const det=[];L.forEach(x=>perOp.forEach(p=>{const d=x.od.get(p.o),dd=x.days.get(p.date);det.push([fmtD(p.date),...base(x),dd?r1(dd.km):0,d&&d.pat?(d.pat==="day"?"Day":"Night"):(dd&&dd.km>=GPS_MIN_KM?"":"Stopped"),d&&d.first!=null?clock(d.first):"",d&&d.last!=null?clock(d.last):"",dd?dd.max:""])}));
-  mk("Daily detail",[{title:"Every car, every day (car-day 06:00–06:00)",header:["Day",...bH,"Km","Day / Night","First move","Last move","Max km/h"],rows:det}]);
+  mk("Daily detail",[{title:"Every car, every day",header:["Day",...bH,"Km","Day / Night","First move","Last move","Max km/h"],rows:det}]);
   mk("Data checks",[{title:"GPS devices not in Car Info",header:["Device name","Days"],rows:[...M.unknown.entries()]},{title:"IMEI in Car Info differs from the GPS system (matched by plate)",header:["Car","IMEI in GPS","IMEI in Car Info"],rows:[...M.imeiBad.values()]}]);
   const wb=X.utils.book_new();sheets.forEach(([n,ws])=>X.utils.book_append_sheet(wb,ws,n.slice(0,31)));
   const name=`GPS_report_${from===to?from:from+"_to_"+to}${M.fo?"_"+M.fo:""}${M.fl?"_"+M.fl:""}.xlsx`.replace(/[^\w.\-]/g,"_");
@@ -3743,7 +3746,8 @@ function vGps(){
   return`<div class="toolbar"><label for="gpsFrom" class="sub">From</label>${sel("gpsFrom",from,dates.map(d=>[d,fmtD(d)]),"From")}<label for="gpsTo" class="sub">to</label>${sel("gpsTo",to,[...dates].reverse().map(d=>[d,fmtD(d)]),"To")}
     ${sel("gpsOwn",M.fo,[["","All owners"],...uniq(fleet.map(c=>c.owner)).map(o=>[o,o])],"Owner")}${sel("gpsLoc",M.fl,[["","All locations"],...uniq(fleet.map(c=>c.location)).map(o=>[o,o])],"Location")}${up}
     ${!S.perm||S.perm.export?`<button class="btn" data-act="gpsrep">⬇ GPS report</button>`:""}<span class="count">${G.length} uploaded day${G.length>1?"s":""} in this period · ${dates.length} kept</span></div>
-  <p class="sub" style="margin:-4px 0 12px">All uploaded days are joined into one timeline. Each car-day is <strong>Day</strong> (driving fits 06:30–19:30) or <strong>Night</strong> (driving fits 18:00–08:00); if it fits neither, it goes to the window with more of its driving time. A car-day runs 06:00–06:00, so a night continues into the next morning. Moves under ${GPS_MOVE_KM} km are ignored.${M.lastComplete?"":` The night of ${fmtD(to)} completes when the next day’s file is uploaded.`}${M.legacy?` <span class="pill warn">${M.legacy} day${M.legacy>1?"s have":" has"} no trip times — upload ${M.legacy>1?"them":"it"} again for day / night results</span>`:""}</p>
+  <p class="sub" style="margin:-4px 0 12px">All uploaded days are joined into one timeline. Each car-day is <strong>Day</strong> (driving fits 06:30–19:30) or <strong>Night</strong> (driving fits 18:00–08:00); if it fits neither, it goes to the window with more of its driving time. A car’s trips are grouped into working spells (a break of 4 hours or more starts a new one), and a spell counts on the day it mostly falls in, so a night continues into the next morning. Moves under ${GPS_MOVE_KM} km are ignored.${M.lastComplete?"":` The night of ${fmtD(to)} completes when the next day’s file is uploaded.`}${M.legacy&&M.legacy>M.noTimes?` <span class="pill warn">${M.legacy-M.noTimes} day${M.legacy-M.noTimes>1?"s were":" was"} uploaded with an older version: Day / Night uses each car’s first and last move that day. Upload ${M.legacy-M.noTimes>1?"them":"it"} again for exact results.</span>`:""}</p>
+  ${M.noTimes?`<p class="notice bad"><strong>${M.noTimes} uploaded day${M.noTimes>1?"s have":" has"} no trip times at all</strong>, so Day / Night can’t be worked out for ${M.noTimes>1?"them":"it"}. Upload the GPS file${M.noTimes>1?"s":""} again and check that “Trips read” in the upload window is not 0. If it is 0, please send the file to your portal admin.</p>`:""}
   <div class="kpis">
    ${kpi(L.length,"GPS cars","",`data-jump="gps-list"`,label)}
    ${kpi(fmtN(km),"Total km","",`data-jump="gps-list"`,`${fmtN(km/cd)} km per car per day`)}
